@@ -1,47 +1,51 @@
-# Chat spam and profanity filter (mpi4py)
+# Chat spam and profanity filter
 
-A live 3-column dashboard: messages fire continuously on the left, get checked in
-parallel in the middle, and the clean output appears on the right.
+Three programs, each run in its own terminal (or on its own machine), talking over TCP:
 
-| Rank | Node | File | Job |
-|---|---|---|---|
-| 0 | Comp A, Sender | `sim/sender.py` | Fires one chat message every `FIRE_INTERVAL` seconds |
-| 1 | Comp B, Filter | `sim/filter_server.py` | Hands each message to a free worker process; blocks spam, masks bad words as `****`, logs counts, forwards clean messages |
-| 2 | Comp C, Receiver | `sim/receiver.py` | Receives only clean messages |
+```
+client.py  ──▶  server.py  ──▶  receiver.py
+           ◀──  (N parallel ◀──
+                 workers)
+```
 
-`sim/dashboard.py` is the Textual UI. It is not an MPI node: it launches the three nodes with `mpirun`
-and shows the events they report over a unix socket (display only).
+| File | Role |
+|---|---|
+| `client.py` | Client 1. Type chat messages; shows replies from the receiver |
+| `server.py` | Every message goes through here. A pool of worker processes checks messages in parallel: spam is blocked (the sender is told why), bad words are replaced with `****`, then the message is forwarded to the other side. Logs every decision and prints totals on exit |
+| `receiver.py` | Shows the filtered messages from the client and can reply; replies are filtered by the server too |
 
-`sim/chat_core.py` holds the banned words, spam patterns, filter logic and settings.
+Client and receiver never talk directly; everything passes through the server.
 
 ## Running
 
+Python 3.15, no extra packages. Start the server first, then the other two in separate terminals:
+
 ```
-uv sync
-./run.sh                         # fires forever; Ctrl+Q or Ctrl+C to stop
-MESSAGES=100 ./run.sh            # stop after 100 messages and show a final summary
-FIRE_INTERVAL=0.05 ./run.sh      # faster still
-./run.sh 2                      # 1, 2, 3 or 4 (default) workers
+python server.py                 # 4 workers (default)
+python receiver.py
+python client.py
 ```
 
-Use a maximized terminal (about 150 columns or more). Press Ctrl+Q or Ctrl+C to quit; when a
-run finishes, the final screen stays up until you press `q`.
+Type a message and press Enter. Ctrl+C quits any of them; the server then prints its filter log.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `MESSAGES` | 0 | Messages to fire; 0 = never ending (default) |
-| `FIRE_INTERVAL` | 0.08 | Seconds between fired messages |
-| `WORK_TIME` | 0.2 | Simulated seconds to check one message (randomized ±40%) |
-| `FILTER_WORKERS` | 4 | Parallel worker processes in the Filter |
+If the receiver isn't connected yet, the server holds the client's messages and delivers them
+when it joins (and the other way round).
 
-## Reading the dashboard
+### Options
 
-- **INPUT**: every fired message, newest at the bottom.
-- **PROCESSING**: what each worker process (with its pid) is checking right now,
-  messages waiting for a free worker, and the filter's decision log with reasons.
-- **OUTPUT**: what the Receiver got: no spam, bad words replaced by `*`.
-  Messages can arrive out of order because workers finish at different times.
-- **Footer**: running totals; the filter's final log appears when the run ends.
+| Program | Option | Default | Meaning |
+|---|---|---|---|
+| server | `--workers N` | 4 | Parallel filter processes (try 1, 2, 3, 4) |
+| server | `--work-time S` | 0.2 | Simulated seconds per check (randomized ±40%) |
+| server | `--host H` | 127.0.0.1 | Use `0.0.0.0` to accept connections from other machines |
+| all | `--port P` | 5000 | TCP port |
+| client, receiver | `--host H` | 127.0.0.1 | Server address |
+| client, receiver | `--name NAME` | Client / Receiver | Name the other side sees |
 
-Real regex checks take microseconds; `WORK_TIME` slows each check down so the
-parallel work is visible.
+Real regex checks take microseconds; `--work-time` slows each check down so the parallel
+workers are visible. Messages are checked in parallel but delivered in the order each side typed them.
+
+## Filter rules
+
+In `server.py`: `BANNED_WORDS` (masked) and `SPAM_PATTERNS` (blocked: links, `free money`,
+`buy now`, suspicious domains).

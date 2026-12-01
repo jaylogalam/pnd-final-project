@@ -1,15 +1,13 @@
 [project]
 name = "pnd-final-project"
 version = "0.1.0"
-description = "Add your description here"
+description = "Chat client, parallel profanity-filter server and receiver over TCP"
 readme = "README.md"
 authors = [
     { name = "Jaylo Galam", email = "jaylogalam04@gmail.com" }
 ]
 requires-python = ">=3.15"
 dependencies = [
-    "mpi4py>=4.1.2",
-    "textual>=8.2.8",
 ]
 
 [project.scripts]
