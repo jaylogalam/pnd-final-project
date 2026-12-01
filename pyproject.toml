@@ -8,6 +8,8 @@ authors = [
 ]
 requires-python = ">=3.15"
 dependencies = [
+    "mpi4py>=4.1.2",
+    "omp4py>=0.1",
 ]
 
 [project.scripts]
