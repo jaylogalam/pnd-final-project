@@ -27,9 +27,27 @@ requests (messages are processed one at a time, in arrival order):
    threads; every thread masks bad words and looks for spam in its words.
 3. Rank 0 gathers the results, rebuilds the text and forwards it.
 
-Rank 0 also runs the TCP side; the other ranks only process text. The server log shows
-which rank and thread checked each word, e.g. `hell@r0t1  idiot@r1t0`, the time taken and
-running filter totals.
+Rank 0 also runs the TCP side; the other ranks only process text. For every message the
+server log prints each step:
+
+```
+14:54:57 ── client -> receiver  Jaylo: "claim your free money now"
+    [1 split]    5 words over 2 MPI rank(s): r0: claim your free   r1: money now
+    [2 scatter]  comm.scatter sends each rank its words; look-ahead word for two-word spam: r0 +"money"
+    [3 check]    omp parallel for, 2 thread(s) per rank, static schedule
+                   rank  thread  word   time (from rank start)  result
+                   r0    t0      claim  0.001s - 0.051s       ok
+                   r0    t0      your   0.051s - 0.101s       ok
+                   r0    t1      free   0.001s - 0.051s       SPAM "free money"
+                   r1    t0      money  0.001s - 0.051s       ok
+                   r1    t1      now    0.001s - 0.051s       ok
+    [4 gather]   comm.gather collects the results on rank 0: r0 (pid 90274) 0.101s   r1 (pid 90275) 0.051s   | round trip 0.101s
+    [5 combine]  BLOCKED (spam "free money"): message dropped
+    [6 forward]  not forwarded; client told it was blocked   | totals: 1 blocked, 1 masked, 0 clean
+```
+
+Words with overlapping times on the same rank were checked at the same time by different
+threads; each rank's times start from 0 when that rank begins its chunk.
 
 On the free-threaded Python (3.15t) `server.py` restarts itself with `-Xgil=0`, because
 importing mpi4py would otherwise switch the GIL back on and the OpenMP threads would run

@@ -49,6 +49,7 @@ BANNED_WORDS = [
     "noob",
     "hell",
     "fuck",
+    "shit",
 ]
 SPAM_PATTERNS = [  # each spans at most two words
     r"https?://\S+",
@@ -65,9 +66,8 @@ def check_word(words, i, work_time):
     """Check words[i]. The next word is included so two-word spam ("free money")
     is found. Returns (masked_word, banned_words_found, spam_match_or_None)."""
     if work_time:
-        time.sleep(
-            work_time
-        )  # real checks take microseconds; makes the parallelism visible
+        # real checks take microseconds; makes the parallelism visible
+        time.sleep(work_time)
     word = words[i]
     pair = word if i + 1 == len(words) else word + " " + words[i + 1]
     spam = _SPAM_RE.search(pair)
@@ -79,12 +79,24 @@ def check_word(words, i, work_time):
 @omp
 def check_chunk(chunk, count, threads, work_time):
     """Runs on every rank. chunk = this rank's `count` words plus one look-ahead
-    word. The words are checked by `threads` OpenMP threads in parallel."""
+    word. The words are checked by `threads` OpenMP threads in parallel.
+    Returns (pid, seconds, per-word results); each result carries the thread
+    number and its start/end time relative to this rank's start."""
     results = [None] * count
-    with omp("parallel for num_threads(threads) schedule(static)"):
+    t0 = time.perf_counter()
+    with omp(
+        "parallel for num_threads(threads) schedule(static) private(start, checked)"
+    ):
         for i in range(count):
-            results[i] = (*check_word(chunk, i, work_time), omp_get_thread_num())
-    return results
+            start = time.perf_counter() - t0
+            checked = check_word(chunk, i, work_time)
+            results[i] = (
+                *checked,
+                omp_get_thread_num(),
+                start,
+                time.perf_counter() - t0,
+            )
+    return os.getpid(), time.perf_counter() - t0, results
 
 
 class TextProcessor:
@@ -116,8 +128,8 @@ class TextProcessor:
 
     def filter(self, text):
         """Rank 0: scatter the words, check them on all ranks, gather, combine.
-        Returns (status, new_text, reason, placement); placement is one
-        (word, rank, thread) per word."""
+        Returns (status, new_text, reason, trace); trace is the list of log lines
+        describing each step."""
         words = text.split()
         n, r = divmod(len(words), self.size)
         jobs, start = [], 0
@@ -125,30 +137,85 @@ class TextProcessor:
             count = n + (rank < r)
             jobs.append((words[start : start + count + 1], count))
             start += count
+
+        trace = [
+            f"[1 split]    {len(words)} word{'s' * (len(words) != 1)} over {self.size} MPI rank(s): "
+            + "   ".join(
+                f"r{rank}: {' '.join(chunk[:count]) or '(none)'}"
+                for rank, (chunk, count) in enumerate(jobs)
+            )
+        ]
+        ahead = [
+            f'r{rank} +"{chunk[count]}"'
+            for rank, (chunk, count) in enumerate(jobs)
+            if count and len(chunk) > count
+        ]
+        trace.append(
+            "[2 scatter]  comm.scatter sends each rank its words"
+            + (
+                f"; look-ahead word for two-word spam: {', '.join(ahead)}"
+                if ahead
+                else ""
+            )
+        )
+
+        t0 = time.perf_counter()
         self._start_round()
         mine = self.comm.scatter(jobs, root=0)
         results = self.comm.gather(
             check_chunk(*mine, self.threads, self.work_time), root=0
         )
+        mpi_time = time.perf_counter() - t0
 
-        masked, banned, spam, placement = [], [], [], []
-        for rank, chunk in enumerate(results):
-            for word, (new_word, found, spam_hit, thread) in zip(jobs[rank][0], chunk):
+        trace.append(
+            f"[3 check]    omp parallel for, {self.threads} thread(s) per rank, static schedule"
+        )
+        width = max((len(w) for w in words), default=4)
+        trace.append(
+            f"               rank  thread  {'word':<{width}}  time (from rank start)  result"
+        )
+        masked, banned, spam = [], [], []
+        for rank, (_, _, chunk) in enumerate(results):
+            for word, (new_word, found, spam_hit, thread, t_start, t_end) in zip(
+                jobs[rank][0], chunk
+            ):
                 masked.append(new_word)
                 banned += found
                 if spam_hit and spam_hit not in spam:
                     spam.append(spam_hit)
-                placement.append((word, rank, thread))
-        if spam:
-            return (
-                "blocked",
-                None,
-                "spam " + ", ".join(f'"{s}"' for s in spam),
-                placement,
+                result = (
+                    f'SPAM "{spam_hit}"'
+                    if spam_hit
+                    else f"BANNED {', '.join(found)} -> {new_word}"
+                    if found
+                    else "ok"
+                )
+                trace.append(
+                    f"               r{rank:<4} t{thread:<6} {word:<{width}}  "
+                    f"{t_start:5.3f}s - {t_end:5.3f}s       {result}"
+                )
+        trace.append(
+            "[4 gather]   comm.gather collects the results on rank 0: "
+            + "   ".join(
+                f"r{rank} (pid {pid}) {secs:.3f}s"
+                for rank, (pid, secs, _) in enumerate(results)
             )
-        if banned:
-            return "masked", " ".join(masked), ", ".join(banned), placement
-        return "clean", " ".join(masked), "", placement
+            + f"   | round trip {mpi_time:.3f}s"
+        )
+
+        if spam:
+            status, new_text = "blocked", None
+            reason = "spam " + ", ".join(f'"{s}"' for s in spam)
+        elif banned:
+            status, new_text, reason = "masked", " ".join(masked), ", ".join(banned)
+        else:
+            status, new_text, reason = "clean", " ".join(masked), ""
+        trace.append(
+            f"[5 combine]  {status.upper()}"
+            + (f" ({reason})" if reason else "")
+            + (f': "{new_text}"' if new_text is not None else ": message dropped")
+        )
+        return status, new_text, reason, trace
 
 
 # ---- TCP side (rank 0) ----------------------------------------------------------
@@ -208,30 +275,29 @@ class ChatServer:
             writer.close()
 
     async def process(self, src, text):
-        t0 = time.perf_counter()
         (
             status,
             new_text,
             reason,
-            placement,
+            trace,
         ) = await asyncio.get_running_loop().run_in_executor(
             self.mpi_thread, self.processor.filter, text
         )
-        elapsed = time.perf_counter() - t0
         self.counts[status] += 1
         c = self.counts
         dst, name = PEER[src], self.names[src]
-        shown = new_text if new_text is not None else text
-        log(
-            f'{src} -> {dst}  {status.upper():<7}  {name}: "{shown}"'
-            + (f"  ({reason})" if reason else "")
+        if status == "blocked":
+            outcome = f"not forwarded; {src} told it was blocked"
+        elif dst in self.writers:
+            outcome = f"forwarded to {dst}"
+        else:
+            outcome = f"{dst} not connected; held until it joins"
+        trace.append(
+            f"[6 forward]  {outcome}   | totals: {c['blocked']} blocked,"
+            f" {c['masked']} masked, {c['clean']} clean"
         )
-        log(
-            "    "
-            + "  ".join(f"{w}@r{r}t{t}" for w, r, t in placement)
-            + f"   [{len(placement)} words, {elapsed:.2f}s | totals: {c['blocked']} blocked,"
-            f" {c['masked']} masked, {c['clean']} clean]"
-        )
+        log(f'── {src} -> {dst}  {name}: "{text}"')
+        print("\n".join("    " + line for line in trace) + "\n", flush=True)
         if status == "blocked":
             self.send(src, {"type": "notice", "text": f"message blocked: {reason}"})
             return
