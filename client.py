@@ -15,9 +15,15 @@ ROLE = "client"
 PROMPT = "You: "
 
 
+last_sent = ""  # libedit keeps returning the submitted line until the next key is typed
+
+
 def show(line):
     """Print above the prompt without losing what is being typed."""
-    sys.stdout.write(f"\r\033[K{line}\n{PROMPT}{readline.get_line_buffer()}")
+    typed = readline.get_line_buffer()
+    if typed.strip() == last_sent:
+        typed = ""
+    sys.stdout.write(f"\r\033[K{line}\n{PROMPT}{typed}")
     sys.stdout.flush()
 
 
@@ -30,6 +36,7 @@ def listen(sock):
 
 
 def main():
+    global last_sent
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--name", default="Client", help="name the other side sees")
     p.add_argument("--host", default="127.0.0.1")
@@ -51,6 +58,7 @@ def main():
     try:
         while True:
             text = input(PROMPT).strip()
+            last_sent = text
             if text:
                 send({"text": text})
     except (KeyboardInterrupt, EOFError, OSError):
