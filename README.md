@@ -7,11 +7,11 @@ client.py  ──▶  server.py  ──▶  receiver.py
            ◀──             ◀──
 ```
 
-| File | Role |
-|---|---|
-| `client.py` | Client 1. Type chat messages; shows replies from the receiver |
-| `server.py` | Every message goes through here: spam is blocked (the sender is told why), bad words are replaced with `****`, then the message is forwarded to the other side |
-| `receiver.py` | Shows the filtered messages from the client and can reply; replies are filtered by the server too |
+| File          | Role                                                                                                                                                           |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `client.py`   | Client 1. Type chat messages; shows replies from the receiver                                                                                                  |
+| `server.py`   | Every message goes through here: spam is blocked (the sender is told why), bad words are replaced with `****`, then the message is forwarded to the other side |
+| `receiver.py` | Shows the filtered messages from the client and can reply; replies are filtered by the server too                                                              |
 
 Client and receiver never talk directly; everything passes through the server.
 
@@ -70,28 +70,21 @@ Enter. Ctrl+C quits any of them.
 If the receiver isn't connected yet, the server holds the client's messages and delivers them
 when it joins (and the other way round).
 
+```
+pkill -f server.py; pkill -f prterun
+```
+
 ### Options
 
-| Program | Option | Default | Meaning |
-|---|---|---|---|
-| server (mpirun) | `-n R` | 1 | MPI ranks the words are split across |
-| server | `--threads T` | 2 | OpenMP threads per rank |
-| server | `--work-time S` | 0.05 | Simulated seconds to check one word |
-| server | `--host H` | 127.0.0.1 | Use `0.0.0.0` to accept connections from other machines |
-| all | `--port P` | 5000 | TCP port |
-| client, receiver | `--host H` | 127.0.0.1 | Server address |
-| client, receiver | `--name NAME` | Client / Receiver | Name the other side sees |
-
-Real regex checks take microseconds; `--work-time` slows each word's check down so the
-parallelism is visible. Measured on a 20-word message:
-
-| Ranks × threads | Time |
-|---|---|
-| 1 × 1 | 1.01s |
-| 1 × 4 | 0.26s |
-| 2 × 2 | 0.25s |
-| 4 × 1 | 0.26s |
-| 4 × 2 | 0.16s |
+| Program          | Option         | Default           | Meaning                                                                    |
+| ---------------- | -------------- | ----------------- | -------------------------------------------------------------------------- |
+| server (mpirun)  | `-n R`         | 1                 | MPI ranks the words are split across                                       |
+| server           | `--threads T`  | 2                 | OpenMP threads per rank                                                    |
+| server           | `--slowdown P` | 50                | Artificial delay per word in percent: 0 = real speed, 100 = 0.1 s per word |
+| server           | `--host H`     | 127.0.0.1         | Use `0.0.0.0` to accept connections from other machines                    |
+| all              | `--port P`     | 5000              | TCP port                                                                   |
+| client, receiver | `--host H`     | 127.0.0.1         | Server address                                                             |
+| client, receiver | `--name NAME`  | Client / Receiver | Name the other side sees                                                   |
 
 ## Filter rules
 

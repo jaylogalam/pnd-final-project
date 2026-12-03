@@ -12,7 +12,7 @@ The text of each message is processed in parallel, on two levels:
     over T threads.
 Rank 0 also runs the TCP side; the other ranks only process text.
 
-Run:  mpirun -n R python server.py [--threads T] [--host H] [--port P] [--work-time S]
+Run:  mpirun -n R python server.py [--threads T] [--host H] [--port P] [--slowdown 0-100] [--base-time S]
       python server.py              (a single rank)
 """
 
@@ -37,6 +37,7 @@ from mpi4py import MPI
 from omp4py import omp, omp_get_thread_num
 
 PEER = {"client": "receiver", "receiver": "client"}
+MAX_WORK_TIME = 0.1  # seconds per word at --slowdown 100
 
 # ---- Filter rules ---------------------------------------------------------------
 BANNED_WORDS = [
@@ -102,8 +103,9 @@ def check_chunk(chunk, count, threads, work_time):
 class TextProcessor:
     """MPI side. Rank 0 calls filter(); ranks > 0 sit in worker_loop()."""
 
-    def __init__(self, comm, threads, work_time):
+    def __init__(self, comm, threads, work_time, base_time=None):
         self.comm, self.threads, self.work_time = comm, threads, work_time
+        self.base_time = base_time  # seconds of a 1 x 1 run, for speedup/efficiency
         self.size = comm.Get_size()
 
     def _start_round(self):
@@ -166,6 +168,7 @@ class TextProcessor:
             check_chunk(*mine, self.threads, self.work_time), root=0
         )
         mpi_time = time.perf_counter() - t0
+        self.last_time = mpi_time
 
         trace.append(
             f"[3 check]    omp parallel for, {self.threads} thread(s) per rank, static schedule"
@@ -202,6 +205,17 @@ class TextProcessor:
             )
             + f"   | round trip {mpi_time:.3f}s"
         )
+        row = f"             {self.size} x {self.threads:<3}  {mpi_time:8.3f}"
+        if self.base_time and mpi_time:
+            speedup = self.base_time / mpi_time
+            row += (
+                f"   {speedup:7.2f}   {speedup / (self.size * self.threads):10.0%}"
+                f"   (base time {self.base_time:.3f}s)"
+            )
+        else:
+            row += "   (no --base-time given)"
+        trace.append("[  stats]   R x T   Time (s)   Speedup   Efficiency")
+        trace.append(row)
 
         if spam:
             status, new_text = "blocked", None
@@ -329,14 +343,29 @@ def main():
     p.add_argument("--port", type=int, default=5000)
     p.add_argument("--threads", type=int, default=2, help="OpenMP threads per MPI rank")
     p.add_argument(
-        "--work-time",
+        "--slowdown",
         type=float,
-        default=0.05,
-        help="simulated seconds to check one word",
+        default=50,
+        metavar="0-100",
+        help="artificial delay per word, in percent: 0 = real speed, "
+        f"100 = {MAX_WORK_TIME}s per word",
+    )
+    p.add_argument(
+        "--base-time",
+        type=float,
+        metavar="S",
+        help="seconds a 1 x 1 run took; enables speedup and efficiency in the stats line",
     )
     args = p.parse_args()
+    if not 0 <= args.slowdown <= 100:
+        p.error("--slowdown must be between 0 and 100")
 
-    processor = TextProcessor(MPI.COMM_WORLD, args.threads, args.work_time)
+    processor = TextProcessor(
+        MPI.COMM_WORLD,
+        args.threads,
+        args.slowdown / 100 * MAX_WORK_TIME,
+        args.base_time,
+    )
     if MPI.COMM_WORLD.Get_rank() != 0:
         processor.worker_loop()
         return
