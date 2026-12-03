@@ -77,34 +77,56 @@ def check_word(words, i, work_time):
     return masked, found, spam.group(0) if spam else None
 
 
+def describe(checked):
+    """One-phrase outcome of a check_word result."""
+    masked, found, spam = checked
+    if spam:
+        return f'SPAM "{spam}"'
+    if found:
+        return f"BANNED {', '.join(found)} -> {masked}"
+    return "ok"
+
+
+def say(line):
+    """Print one whole line at once so lines from different threads don't mix."""
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
 @omp
-def check_chunk(chunk, count, threads, work_time):
+def check_chunk(chunk, count, threads, work_time, rank=0, live=False):
     """Runs on every rank. chunk = this rank's `count` words plus one look-ahead
     word. The words are checked by `threads` OpenMP threads in parallel.
+    With `live`, each thread prints a line when it starts and when it finishes a
+    word, so the work shows up while it happens.
     Returns (pid, seconds, per-word results); each result carries the thread
     number and its start/end time relative to this rank's start."""
     results = [None] * count
     t0 = time.perf_counter()
     with omp(
-        "parallel for num_threads(threads) schedule(static) private(start, checked)"
+        "parallel for num_threads(threads) schedule(static) private(start, checked, thread)"
     ):
         for i in range(count):
+            thread = omp_get_thread_num()
             start = time.perf_counter() - t0
+            if live:
+                say(f"               r{rank} t{thread}  {start:5.3f}s  checking {chunk[i]}")
             checked = check_word(chunk, i, work_time)
-            results[i] = (
-                *checked,
-                omp_get_thread_num(),
-                start,
-                time.perf_counter() - t0,
-            )
+            results[i] = (*checked, thread, start, time.perf_counter() - t0)
+            if live:
+                say(
+                    f"               r{rank} t{thread}  {results[i][5]:5.3f}s  "
+                    f"{chunk[i]}: {describe(checked)}"
+                )
     return os.getpid(), time.perf_counter() - t0, results
 
 
 class TextProcessor:
     """MPI side. Rank 0 calls filter(); ranks > 0 sit in worker_loop()."""
 
-    def __init__(self, comm, threads, work_time, base_time=None):
+    def __init__(self, comm, threads, work_time, base_time=None, live=False):
         self.comm, self.threads, self.work_time = comm, threads, work_time
+        self.live = live  # print each step as it happens (server only)
         self.base_time = base_time  # seconds of a 1 x 1 run, for speedup/efficiency
         self.size = comm.Get_size()
 
@@ -122,7 +144,10 @@ class TextProcessor:
             job = self.comm.scatter(None, root=0)
             if job is None:
                 return
-            self.comm.gather(check_chunk(*job, self.threads, self.work_time), root=0)
+            self.comm.gather(
+                check_chunk(*job, self.threads, self.work_time, self.comm.Get_rank(), self.live),
+                root=0,
+            )
 
     def stop_workers(self):
         self._start_round()
@@ -130,8 +155,8 @@ class TextProcessor:
 
     def filter(self, text):
         """Rank 0: scatter the words, check them on all ranks, gather, combine.
-        Returns (status, new_text, reason, trace); trace is the list of log lines
-        describing each step."""
+        Returns (status, new_text, reason). With `live`, every step is printed
+        as it happens."""
         words = text.split()
         n, r = divmod(len(words), self.size)
         jobs, start = [], 0
@@ -140,82 +165,48 @@ class TextProcessor:
             jobs.append((words[start : start + count + 1], count))
             start += count
 
-        trace = [
-            f"[1 split]    {len(words)} word{'s' * (len(words) != 1)} over {self.size} MPI rank(s): "
-            + "   ".join(
-                f"r{rank}: {' '.join(chunk[:count]) or '(none)'}"
+        if self.live:
+            say(
+                f"    [1 split]    {len(words)} word{'s' * (len(words) != 1)} over {self.size} MPI rank(s): "
+                + "   ".join(
+                    f"r{rank}: {' '.join(chunk[:count]) or '(none)'}"
+                    for rank, (chunk, count) in enumerate(jobs)
+                )
+            )
+            ahead = [
+                f'r{rank} +"{chunk[count]}"'
                 for rank, (chunk, count) in enumerate(jobs)
+                if count and len(chunk) > count
+            ]
+            say(
+                "    [2 scatter]  comm.scatter sends each rank its words"
+                + (
+                    f"; look-ahead word for two-word spam: {', '.join(ahead)}"
+                    if ahead
+                    else ""
+                )
             )
-        ]
-        ahead = [
-            f'r{rank} +"{chunk[count]}"'
-            for rank, (chunk, count) in enumerate(jobs)
-            if count and len(chunk) > count
-        ]
-        trace.append(
-            "[2 scatter]  comm.scatter sends each rank its words"
-            + (
-                f"; look-ahead word for two-word spam: {', '.join(ahead)}"
-                if ahead
-                else ""
+            say(
+                f"    [3 check]    omp parallel for, {self.threads} thread(s) per rank, static schedule"
+                " (times from each rank's start)"
             )
-        )
 
         t0 = time.perf_counter()
         self._start_round()
         mine = self.comm.scatter(jobs, root=0)
         results = self.comm.gather(
-            check_chunk(*mine, self.threads, self.work_time), root=0
+            check_chunk(*mine, self.threads, self.work_time, 0, self.live), root=0
         )
         mpi_time = time.perf_counter() - t0
         self.last_time = mpi_time
 
-        trace.append(
-            f"[3 check]    omp parallel for, {self.threads} thread(s) per rank, static schedule"
-        )
-        width = max((len(w) for w in words), default=4)
-        trace.append(
-            f"               rank  thread  {'word':<{width}}  time (from rank start)  result"
-        )
         masked, banned, spam = [], [], []
-        for rank, (_, _, chunk) in enumerate(results):
-            for word, (new_word, found, spam_hit, thread, t_start, t_end) in zip(
-                jobs[rank][0], chunk
-            ):
+        for _, _, chunk in results:
+            for new_word, found, spam_hit, *_ in chunk:
                 masked.append(new_word)
                 banned += found
                 if spam_hit and spam_hit not in spam:
                     spam.append(spam_hit)
-                result = (
-                    f'SPAM "{spam_hit}"'
-                    if spam_hit
-                    else f"BANNED {', '.join(found)} -> {new_word}"
-                    if found
-                    else "ok"
-                )
-                trace.append(
-                    f"               r{rank:<4} t{thread:<6} {word:<{width}}  "
-                    f"{t_start:5.3f}s - {t_end:5.3f}s       {result}"
-                )
-        trace.append(
-            "[4 gather]   comm.gather collects the results on rank 0: "
-            + "   ".join(
-                f"r{rank} (pid {pid}) {secs:.3f}s"
-                for rank, (pid, secs, _) in enumerate(results)
-            )
-            + f"   | round trip {mpi_time:.3f}s"
-        )
-        row = f"             {self.size} x {self.threads:<3}  {mpi_time:8.3f}"
-        if self.base_time and mpi_time:
-            speedup = self.base_time / mpi_time
-            row += (
-                f"   {speedup:7.2f}   {speedup / (self.size * self.threads):10.0%}"
-                f"   (base time {self.base_time:.3f}s)"
-            )
-        else:
-            row += "   (no --base-time given)"
-        trace.append("[  stats]   R x T   Time (s)   Speedup   Efficiency")
-        trace.append(row)
 
         if spam:
             status, new_text = "blocked", None
@@ -224,12 +215,33 @@ class TextProcessor:
             status, new_text, reason = "masked", " ".join(masked), ", ".join(banned)
         else:
             status, new_text, reason = "clean", " ".join(masked), ""
-        trace.append(
-            f"[5 combine]  {status.upper()}"
-            + (f" ({reason})" if reason else "")
-            + (f': "{new_text}"' if new_text is not None else ": message dropped")
-        )
-        return status, new_text, reason, trace
+
+        if self.live:
+            say(
+                "    [4 gather]   comm.gather collects the results on rank 0: "
+                + "   ".join(
+                    f"r{rank} (pid {pid}) {secs:.3f}s"
+                    for rank, (pid, secs, _) in enumerate(results)
+                )
+                + f"   | round trip {mpi_time:.3f}s"
+            )
+            row = f"                 {self.size} x {self.threads:<3}  {mpi_time:8.3f}"
+            if self.base_time and mpi_time:
+                speedup = self.base_time / mpi_time
+                row += (
+                    f"   {speedup:7.2f}   {speedup / (self.size * self.threads):10.0%}"
+                    f"   (base time {self.base_time:.3f}s)"
+                )
+            else:
+                row += "   (no --base-time given)"
+            say("    [  stats]   R x T   Time (s)   Speedup   Efficiency")
+            say(row)
+            say(
+                f"    [5 combine]  {status.upper()}"
+                + (f" ({reason})" if reason else "")
+                + (f': "{new_text}"' if new_text is not None else ": message dropped")
+            )
+        return status, new_text, reason
 
 
 # ---- TCP side (rank 0) ----------------------------------------------------------
@@ -289,29 +301,27 @@ class ChatServer:
             writer.close()
 
     async def process(self, src, text):
+        dst, name = PEER[src], self.names[src]
+        log(f'── {src} -> {dst}  {name}: "{text}"')
         (
             status,
             new_text,
             reason,
-            trace,
         ) = await asyncio.get_running_loop().run_in_executor(
             self.mpi_thread, self.processor.filter, text
         )
         self.counts[status] += 1
         c = self.counts
-        dst, name = PEER[src], self.names[src]
         if status == "blocked":
             outcome = f"not forwarded; {src} told it was blocked"
         elif dst in self.writers:
             outcome = f"forwarded to {dst}"
         else:
             outcome = f"{dst} not connected; held until it joins"
-        trace.append(
-            f"[6 forward]  {outcome}   | totals: {c['blocked']} blocked,"
-            f" {c['masked']} masked, {c['clean']} clean"
+        say(
+            f"    [6 forward]  {outcome}   | totals: {c['blocked']} blocked,"
+            f" {c['masked']} masked, {c['clean']} clean\n"
         )
-        log(f'── {src} -> {dst}  {name}: "{text}"')
-        print("\n".join("    " + line for line in trace) + "\n", flush=True)
         if status == "blocked":
             self.send(src, {"type": "notice", "text": f"message blocked: {reason}"})
             return
@@ -365,6 +375,7 @@ def main():
         args.threads,
         args.slowdown / 100 * MAX_WORK_TIME,
         args.base_time,
+        live=True,
     )
     if MPI.COMM_WORLD.Get_rank() != 0:
         processor.worker_loop()
