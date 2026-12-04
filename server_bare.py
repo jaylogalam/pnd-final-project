@@ -58,6 +58,25 @@ def check_word(words, i, work_time):
     return masked, found, spam.group(0) if spam else None
 
 
+def describe(checked):
+    """One-phrase outcome of a check_word result."""
+    masked, found, spam = checked
+    if spam:
+        return f'SPAM "{spam}"'
+    if found:
+        return f"BANNED {', '.join(found)} -> {masked}"
+    return "ok"
+
+
+def combine(masked, banned, spam):
+    """Merge the per-word results into (status, new_text, reason)."""
+    if spam:
+        return "blocked", None, "spam " + ", ".join(f'"{s}"' for s in spam)
+    if banned:
+        return "masked", " ".join(masked), ", ".join(banned)
+    return "clean", " ".join(masked), ""
+
+
 def filter_text(text, work_time):
     """Check every word in order. Returns (status, new_text, reason, trace);
     trace is the list of log lines describing each step."""
@@ -71,33 +90,21 @@ def filter_text(text, work_time):
     masked, banned, spam = [], [], []
     for i, word in enumerate(words):
         start = time.perf_counter() - t0
-        new_word, found, spam_hit = check_word(words, i, work_time)
+        checked = check_word(words, i, work_time)
         end = time.perf_counter() - t0
+        new_word, found, spam_hit = checked
         masked.append(new_word)
         banned += found
         if spam_hit and spam_hit not in spam:
             spam.append(spam_hit)
-        result = (
-            f'SPAM "{spam_hit}"'
-            if spam_hit
-            else f"BANNED {', '.join(found)} -> {new_word}"
-            if found
-            else "ok"
-        )
         trace.append(
-            f"               {word:<{width}}  {start:5.3f}s - {end:5.3f}s  {result}"
+            f"               {word:<{width}}  {start:5.3f}s - {end:5.3f}s  {describe(checked)}"
         )
     total = time.perf_counter() - t0
     trace.append("[  stats]   R x T   Time (s)   Speedup   Efficiency")
     trace.append(f"             1 x 1   {total:8.4f}   {1:7.2f}   {1:10.0%}   (this is the 1 x 1 base time)")
 
-    if spam:
-        status, new_text = "blocked", None
-        reason = "spam " + ", ".join(f'"{s}"' for s in spam)
-    elif banned:
-        status, new_text, reason = "masked", " ".join(masked), ", ".join(banned)
-    else:
-        status, new_text, reason = "clean", " ".join(masked), ""
+    status, new_text, reason = combine(masked, banned, spam)
     trace.append(
         f"[3 combine]  {status.upper()}"
         + (f" ({reason})" if reason else "")
@@ -131,24 +138,43 @@ class ChatServer:
         writer.write((json.dumps(obj) + "\n").encode())
         return True
 
-    async def handle(self, reader, writer):
-        try:
-            hello = json.loads(await reader.readline())
-            role = hello["role"]
-            if role not in PEER:
-                raise ValueError(role)
-        except ValueError, KeyError, TypeError:
-            writer.close()
-            return
+    def attach(self, role, writer, hello):
+        """Make `writer` the connection for `role`, replacing any older one."""
         old = self.writers.get(role)
         if old is not None:
             old.close()
         self.writers[role] = writer
         self.names[role] = hello.get("name") or self.names[role]
         log(f"{role} connected as {self.names[role]!r}")
+
+    def flush_pending(self, role):
+        """Deliver what was held while `role` was away."""
         for obj in self.pending[role]:
             self.send(role, obj)
         self.pending[role].clear()
+
+    def detach(self, role, writer):
+        if self.writers.get(role) is writer:
+            del self.writers[role]
+            log(f"{role} disconnected")
+        writer.close()
+
+    async def read_hello(self, reader):
+        """First line of a connection. Returns the hello dict, or None if invalid."""
+        try:
+            hello = json.loads(await reader.readline())
+            return hello if hello["role"] in PEER else None
+        except ValueError, KeyError, TypeError:
+            return None
+
+    async def handle(self, reader, writer):
+        hello = await self.read_hello(reader)
+        if hello is None:
+            writer.close()
+            return
+        role = hello["role"]
+        self.attach(role, writer, hello)
+        self.flush_pending(role)
         try:
             async for raw in reader:
                 text = json.loads(raw).get("text", "").strip()
@@ -157,41 +183,42 @@ class ChatServer:
         except ConnectionError, json.JSONDecodeError:
             pass
         finally:
-            if self.writers.get(role) is writer:
-                del self.writers[role]
-                log(f"{role} disconnected")
-            writer.close()
+            self.detach(role, writer)
+
+    def totals(self):
+        c = self.counts
+        return f"{c['blocked']} blocked, {c['masked']} masked, {c['clean']} clean"
+
+    def forward_outcome(self, status, src, dst):
+        if status == "blocked":
+            return f"not forwarded; {src} told it was blocked"
+        if dst in self.writers:
+            return f"forwarded to {dst}"
+        return f"{dst} not connected; held until it joins"
+
+    def deliver(self, src, dst, name, status, new_text, reason):
+        """Send the filtered message on, or tell the sender why it was not."""
+        if status == "blocked":
+            self.send(src, {"type": "notice", "text": f"message blocked: {reason}"})
+        elif not self.send(dst, {"type": "chat", "name": name, "text": new_text}):
+            self.send(
+                src,
+                {"type": "notice", "text": f"{dst} is not connected; delivering when it joins"},
+            )
 
     async def process(self, src, text):
         status, new_text, reason, trace = await asyncio.get_running_loop().run_in_executor(
             self.worker, filter_text, text, self.work_time
         )
         self.counts[status] += 1
-        c = self.counts
         dst, name = PEER[src], self.names[src]
-        if status == "blocked":
-            outcome = f"not forwarded; {src} told it was blocked"
-        elif dst in self.writers:
-            outcome = f"forwarded to {dst}"
-        else:
-            outcome = f"{dst} not connected; held until it joins"
         trace.append(
-            f"[4 forward]  {outcome}   | totals: {c['blocked']} blocked,"
-            f" {c['masked']} masked, {c['clean']} clean"
+            f"[4 forward]  {self.forward_outcome(status, src, dst)}"
+            f"   | totals: {self.totals()}"
         )
         log(f'── {src} -> {dst}  {name}: "{text}"')
         print("\n".join("    " + line for line in trace) + "\n", flush=True)
-        if status == "blocked":
-            self.send(src, {"type": "notice", "text": f"message blocked: {reason}"})
-            return
-        if not self.send(dst, {"type": "chat", "name": name, "text": new_text}):
-            self.send(
-                src,
-                {
-                    "type": "notice",
-                    "text": f"{dst} is not connected; delivering when it joins",
-                },
-            )
+        self.deliver(src, dst, name, status, new_text, reason)
 
     async def serve(self, host, port):
         server = await asyncio.start_server(self.handle, host, port)
@@ -203,7 +230,7 @@ class ChatServer:
             await server.serve_forever()
 
 
-def main():
+def parse_args():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument(
         "--host", default="127.0.0.1", help="use 0.0.0.0 to accept other machines"
@@ -220,17 +247,18 @@ def main():
     args = p.parse_args()
     if not 0 <= args.slowdown <= 100:
         p.error("--slowdown must be between 0 and 100")
+    return args
 
+
+def main():
+    args = parse_args()
     chat = ChatServer(args.slowdown / 100 * MAX_WORK_TIME)
     try:
         asyncio.run(chat.serve(args.host, args.port))
     except KeyboardInterrupt:
         pass
     chat.worker.shutdown()
-    c = chat.counts
-    print(
-        f"\nFilter log: {c['blocked']} blocked, {c['masked']} masked, {c['clean']} clean"
-    )
+    print(f"\nFilter log: {chat.totals()}")
 
 
 if __name__ == "__main__":

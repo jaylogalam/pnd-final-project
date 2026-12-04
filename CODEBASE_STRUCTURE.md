@@ -1,37 +1,42 @@
-# Codebase documentation
+### How MPI is used
 
-Reference for the code in this repository, file by file.
+Every rank runs the same program (SPMD). Rank 0 also runs the TCP server; the other ranks
+only check words. These functions carry the MPI logic:
 
-## Files
+| Function                      | MPI role                                                                  |
+| ----------------------------- | ------------------------------------------------------------------------- |
+| `main`                        | Splits the ranks: rank 0 runs the server, ranks above 0 enter `worker_loop` |
+| `split_jobs`                  | Divides the words over the ranks, with one look-ahead word each           |
+| `TextProcessor._run_round`    | `scatter` the jobs, check on every rank, `gather` the results on rank 0   |
+| `TextProcessor.worker_loop`   | The same steps from the receiving side, for ranks above 0                 |
+| `TextProcessor._start_round`  | Non-blocking barrier (`Ibarrier`) so all ranks start a round together     |
+| `combine`                     | Merges the gathered results into one decision on rank 0                   |
 
-| File                       | Purpose                                                              |
-| -------------------------- | -------------------------------------------------------------------- |
-| `server.py`                | Chat server. Filters each message in parallel with MPI and OpenMP    |
-| `server_bare.py`           | Chat server with the same rules, filtering on a single thread        |
-| `client.py`                | Terminal chat program for the `client` role                          |
-| `receiver.py`              | Terminal chat program for the `receiver` role                        |
-| `run.sh`                   | Opens `server.py`, `client.py`, `receiver.py` in three terminals     |
-| `run_bare.sh`              | Opens `server_bare.py`, `client.py`, `receiver.py` in three terminals |
-| `pyproject.toml`           | Project metadata. Depends on `mpi4py>=4.1.2`, `omp4py>=0.1`, Python `>=3.15` |
-| `src/pnd_final_project/__init__.py` | uv package stub. `main()` only prints a greeting. Not used    |
+Two more functions complete the picture:
+- `check_chunk` is the per-rank work. MPI gives processes across ranks; the `@omp`
+  `parallel for` inside it gives threads within each rank.
+- `TextProcessor.stop_workers` scatters `None` to every rank so each `worker_loop` returns.
 
-## Wire format
+Flow for one message:
 
-Client, receiver and server exchange one JSON object per line over TCP (default
-`127.0.0.1:5000`).
+```mermaid
+sequenceDiagram
+    participant R0 as Rank 0 (filter)
+    participant Rn as Ranks > 0 (worker_loop)
+    R0->>R0: split_jobs
+    R0->>Rn: _start_round (Ibarrier)
+    R0->>Rn: scatter(jobs)
+    par each rank
+        R0->>R0: check_chunk (OpenMP threads)
+    and
+        Rn->>Rn: check_chunk (OpenMP threads)
+    end
+    Rn->>R0: gather(results)
+    R0->>R0: combine
+```
 
-| Direction         | Object                                               | Meaning                                  |
-| ----------------- | ---------------------------------------------------- | ---------------------------------------- |
-| program -> server | `{"role": "client" \| "receiver", "name": str}`      | First line after connecting              |
-| program -> server | `{"text": str}`                                      | A chat message                           |
-| server -> program | `{"type": "chat", "name": str, "text": str}`         | A message from the other side            |
-| server -> program | `{"type": "notice", "text": str}`                    | A server message to the sender           |
-
----
-
-## `server.py`
-
-Run: `mpirun -n R python server.py [--threads T] [--host H] [--port P] [--slowdown 0-100] [--base-time S]`
+`ChatServer.mpi_thread` is a one-thread executor. It makes rank 0 issue all MPI calls from
+one thread, one message at a time in arrival order, and keeps them out of the asyncio loop.
 
 ### Start-up
 
@@ -102,18 +107,34 @@ Returns:
 - `results`: list of `count` tuples `(masked, found, spam, thread, start, end)`, where
   `thread` is the OpenMP thread number and `start` / `end` are seconds since the call began.
 
+#### `split_jobs(words, size) -> list[(chunk, count)]`
+
+Rank 0. `n, r = divmod(len(words), size)`. Rank `i` gets `n + 1` words if `i < r`,
+otherwise `n`. Each job is `(words[start : start + count + 1], count)`, so every job
+includes the next word as a look-ahead.
+
+#### `combine(results) -> (status, new_text, reason)`
+
+Rank 0. Walks the gathered results in rank order and word order, collecting the masked
+words, all banned words, and the distinct spam matches. Then decides:
+
+| `status`    | Condition                | `new_text`            | `reason`                         |
+| ----------- | ------------------------ | --------------------- | -------------------------------- |
+| `"blocked"` | any spam match           | `None`                | `spam "<m1>", "<m2>"`            |
+| `"masked"`  | no spam, banned word(s)  | masked words joined   | banned words, comma-separated    |
+| `"clean"`   | nothing found            | masked words joined   | `""`                             |
+
+#### `say_combined(status, new_text, reason)`
+
+Live trace only. Prints the `[5 combine]` line.
+
 #### `log(text)`
 
 Prints `HH:MM:SS text` and flushes.
 
-#### `main()`
+#### `parse_args() -> Namespace`
 
-Parses arguments, builds a `TextProcessor` with `live=True`, then:
-- ranks above 0 call `TextProcessor.worker_loop()` and return;
-- rank 0 builds a `ChatServer` and runs `asyncio.run(chat.serve(host, port))`.
-
-On Ctrl+C rank 0 shuts down the executor, calls `stop_workers()`, and prints
-`Filter log: N blocked, N masked, N clean`.
+Parses the arguments below and exits with an error if `--slowdown` is outside 0 to 100.
 
 | Argument      | Default     | Description                                                          |
 | ------------- | ----------- | -------------------------------------------------------------------- |
@@ -123,7 +144,15 @@ On Ctrl+C rank 0 shuts down the executor, calls `stop_workers()`, and prints
 | `--slowdown`  | `50`        | Delay per word in percent of `MAX_WORK_TIME`. Must be 0 to 100       |
 | `--base-time` | none        | Seconds of a 1 x 1 run. Enables speedup and efficiency in the stats line |
 
-`work_time` passed to the processor is `slowdown / 100 * MAX_WORK_TIME`.
+#### `main()`
+
+Calls `parse_args`, builds a `TextProcessor` with `live=True` and
+`work_time = slowdown / 100 * MAX_WORK_TIME`, then:
+- ranks above 0 call `TextProcessor.worker_loop()` and return;
+- rank 0 builds a `ChatServer` and runs `asyncio.run(chat.serve(host, port))`.
+
+On Ctrl+C rank 0 shuts down the executor, calls `stop_workers()`, and prints
+`Filter log: <totals>`.
 
 ### Class `TextProcessor`
 
@@ -158,29 +187,22 @@ Returns when the scattered job is `None`.
 Rank 0. Calls `_start_round()` and scatters `None` to every rank so each `worker_loop`
 returns.
 
+#### `_run_round(jobs) -> (results, seconds)`
+
+Rank 0. `_start_round()`, `comm.scatter(jobs, root=0)`, rank 0 runs `check_chunk` on its own
+job, then `comm.gather(...)`. Returns the gathered results and the elapsed time.
+
+#### `_say_scatter(words, jobs)`, `_say_gather(results, mpi_time)`, `_say_stats(mpi_time)`
+
+Live trace only. They print `[1 split]`, `[2 scatter]`, `[3 check]`; `[4 gather]`; and the
+stats line (`R x T`, time, and speedup and efficiency when `base_time` is set). Speedup is
+`base_time / time`, efficiency is `speedup / (size * threads)`.
+
 #### `filter(text) -> (status, new_text, reason)`
 
-Rank 0. Checks one message.
-
-1. **Split:** `words = text.split()`; `n, r = divmod(len(words), size)`. Rank `i` gets
-   `n + 1` words if `i < r`, otherwise `n`. Each job is `(words[start : start + count + 1], count)`,
-   so every job includes the next word as a look-ahead.
-2. **Scatter, check, gather:** `_start_round()`, `comm.scatter(jobs, root=0)`, rank 0 runs
-   `check_chunk` on its own job, then `comm.gather(...)`. The elapsed time is stored in
-   `last_time`.
-3. **Combine:** walks the gathered results in rank order and word order, collecting the
-   masked words, all banned words, and the distinct spam matches.
-4. **Decide:**
-
-| `status`    | Condition                | `new_text`            | `reason`                         |
-| ----------- | ------------------------ | --------------------- | -------------------------------- |
-| `"blocked"` | any spam match           | `None`                | `spam "<m1>", "<m2>"`            |
-| `"masked"`  | no spam, banned word(s)  | masked words joined   | banned words, comma-separated    |
-| `"clean"`   | nothing found            | masked words joined   | `""`                             |
-
-With `live`, it also prints the steps `[1 split]`, `[2 scatter]`, `[3 check]`, `[4 gather]`,
-a stats line (`R x T`, time, and speedup and efficiency when `base_time` is set), and
-`[5 combine]`. Speedup is `base_time / time`, efficiency is `speedup / (size * threads)`.
+Rank 0. Checks one message: `split_jobs`, then `_run_round`, then `combine`. Stores the
+elapsed time in `last_time`. With `live`, it prints each step as it happens, ending with
+`say_combined`.
 
 ### Class `ChatServer`
 
@@ -202,28 +224,52 @@ TCP side, run on rank 0 with `asyncio`.
 Writes `obj` as a JSON line to `writers[role]` and returns `True`. If that role is not
 connected, appends `obj` to `pending[role]` and returns `False`.
 
+#### `attach(role, writer, hello)`
+
+Closes any older connection with the same role, registers `writer`, and sets `names[role]`
+from the `name` field (falls back to the existing name).
+
+#### `flush_pending(role)`
+
+Sends and clears everything in `pending[role]`.
+
+#### `detach(role, writer)`
+
+Removes the writer if it is still the registered one, logs the disconnect, and closes the
+socket.
+
+#### `async read_hello(reader) -> dict | None`
+
+Reads the first line. Returns the hello dict, or `None` if it is not valid JSON, lacks
+`role`, or the role is not in `PEER`.
+
 #### `async handle(reader, writer)`
 
-Handles one connection.
-1. Reads the first line and takes `role`. If it is not valid JSON, lacks `role`, or the
-   role is not in `PEER`, closes the connection.
-2. Closes any older connection with the same role and registers the new one.
-3. Sets `names[role]` from the `name` field (falls back to the existing name).
-4. Sends and clears everything in `pending[role]`.
-5. For each further line, takes `text` (stripped) and, if non-empty, awaits
-   `process(role, text)`.
-6. On disconnect or invalid JSON it stops, removes the writer if it is still the
-   registered one, and closes the socket.
+Handles one connection: `read_hello` (closes the socket on `None`), `attach`,
+`flush_pending`, then for each further line takes `text` (stripped) and, if non-empty,
+awaits `process(role, text)`. On disconnect or invalid JSON it stops and calls `detach`.
+
+#### `totals() -> str`
+
+Returns `"N blocked, N masked, N clean"` from `counts`.
+
+#### `forward_outcome(status, src, dst) -> str`
+
+Text for the `[6 forward]` line: not forwarded (blocked), forwarded, or held because
+`dst` is not connected.
+
+#### `deliver(src, dst, name, status, new_text, reason)`
+
+If `blocked`: sends the sender `{"type": "notice", "text": "message blocked: <reason>"}`.
+Otherwise sends `{"type": "chat", "name": name, "text": new_text}` to `dst`. If that side is
+not connected, the message is held and the sender gets a notice:
+`<dst> is not connected; delivering when it joins`.
 
 #### `async process(src, text)`
 
 1. Runs `processor.filter(text)` on `mpi_thread` through `run_in_executor`.
-2. Increments `counts[status]` and prints `[6 forward]` with the outcome and totals.
-3. If `blocked`: sends the sender `{"type": "notice", "text": "message blocked: <reason>"}`
-   and stops.
-4. Otherwise sends `{"type": "chat", "name": <sender name>, "text": new_text}` to
-   `PEER[src]`. If that side is not connected, the message is held and the sender gets
-   a notice: `<dst> is not connected; delivering when it joins`.
+2. Increments `counts[status]` and prints `[6 forward]` with `forward_outcome` and `totals`.
+3. Calls `deliver`.
 
 #### `async serve(host, port)`
 
@@ -240,8 +286,9 @@ Same wire format, rules and TCP behavior as `server.py`, with no MPI and no Open
 not import `mpi4py` or `omp4py`.
 
 Identical to `server.py`: `PEER`, `MAX_WORK_TIME`, `BANNED_WORDS`, `SPAM_PATTERNS`,
-`_WORD_RE`, `_SPAM_RE`, `check_word`, `log`, and the `ChatServer` methods `send`, `handle`
-and `serve`.
+`_WORD_RE`, `_SPAM_RE`, `check_word`, `describe`, `log`, and the `ChatServer` methods `send`,
+`attach`, `flush_pending`, `detach`, `read_hello`, `handle`, `totals`, `forward_outcome`,
+`deliver` and `serve`.
 
 Different:
 
@@ -272,13 +319,8 @@ Arguments `--host`, `--port`, `--slowdown` as in `server.py`. There is no `--thr
 
 ## `client.py` and `receiver.py`
 
-Both files have the same code. They differ only in:
-
-| Item               | `client.py`   | `receiver.py` |
-| ------------------ | ------------- | ------------- |
-| `ROLE`             | `"client"`    | `"receiver"`  |
-| `--name` default   | `"Client"`    | `"Receiver"`  |
-| Module docstring   | Client 1      | Receiver      |
+Both files have the same code except `ROLE` (`"client"` or `"receiver"`) and the module
+docstring. The `--name` default is `ROLE.capitalize()`.
 
 Run: `python client.py [--name NAME] [--host H] [--port P]` (same for `receiver.py`).
 
@@ -304,39 +346,26 @@ Runs on a daemon thread. For each JSON line from the server:
 When the stream ends it shows `[server] connection closed` and calls
 `_thread.interrupt_main()` to stop the input loop.
 
+#### `parse_args() -> Namespace`
+
+Defines `--name` (default `ROLE.capitalize()`), `--host` (default `127.0.0.1`) and `--port`
+(default `5000`).
+
+#### `connect(host, port) -> socket`
+
+Opens the TCP connection with `socket.create_connection`. On failure exits with a message
+telling the user to start the server first.
+
+#### `send(sock, obj)`
+
+Writes `json.dumps(obj) + "\n"` to the socket.
+
+#### `chat_loop(sock)`
+
+Loops on `input(PROMPT)`, sets `last_sent`, and sends each non-empty stripped line as
+`{"text": line}`. Runs until Ctrl+C, EOF or a socket error.
+
 #### `main()`
 
-1. Parses `--name`, `--host` (default `127.0.0.1`), `--port` (default `5000`).
-2. Connects with `socket.create_connection`. On failure exits with a message telling the
-   user to start the server first.
-3. Sends `{"role": ROLE, "name": name}`.
-4. Starts `listen` on a daemon thread.
-5. Loops on `input(PROMPT)`. Each non-empty stripped line is sent as `{"text": line}`.
-6. Ctrl+C, EOF or a socket error ends the loop; the socket is closed.
-
-The inner function `send(obj)` writes `json.dumps(obj) + "\n"` to the socket.
-
----
-
-## `run.sh`
-
-`./run.sh [RANKS] [THREADS] [SLOWDOWN] [BASE_TIME] [server args...]`
-
-| Argument    | Default | Used as                                        |
-| ----------- | ------- | ---------------------------------------------- |
-| `RANKS`     | `1`     | `mpiexec -n RANKS`                             |
-| `THREADS`   | `1`     | `--threads`                                    |
-| `SLOWDOWN`  | `50`    | `--slowdown`                                   |
-| `BASE_TIME` | none    | `--base-time`, if given                        |
-
-Changes to the script's own directory, opens a terminal for the server (the
-`$TERMINAL` command, default `xdg-terminal-exec`), waits 2 seconds, then opens terminals
-for `client.py` and `receiver.py`. Programs are started with `uv run`. Each terminal waits
-for Enter when its program exits.
-
-## `run_bare.sh`
-
-`./run_bare.sh [SLOWDOWN] [server args...]`
-
-Same as `run.sh`, but starts `server_bare.py --slowdown SLOWDOWN` and has no ranks, threads
-or base time.
+Calls `parse_args` and `connect`, sends `{"role": ROLE, "name": name}`, starts `listen` on a
+daemon thread, then runs `chat_loop`. The socket is closed when the loop ends.

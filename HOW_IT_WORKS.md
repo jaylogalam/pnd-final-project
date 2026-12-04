@@ -253,3 +253,25 @@ delivers close to the full speedup, and it adds little for short messages. These
 come from manual runs with few repetitions and an artificial per-word delay
 (`--slowdown`), so they show how the splitting scales, not how fast real moderation would
 be.
+
+## How to use the system
+
+You need two chat windows and the moderator running. One command opens all three for you.
+
+1. **Start everything.** In the project folder, run `./run.sh`. Three terminal windows
+   open: the server, the client and the receiver. Wait a couple of seconds.
+2. **Chat.** Click the **client** window, type a message and press Enter. It appears in
+   the **receiver** window. Reply from the receiver window the same way.
+3. **See the moderator at work.**
+   - Type `what a damn day`. The other side sees `what a **** day`.
+   - Type `free money now`. It is not delivered, and you get a notice saying it was
+     blocked as spam.
+4. **Watch the server window.** It shows each message being checked and what was done
+   with it. You do not need to touch it.
+5. **Stop.** Press `Ctrl+C` in a window to close it. Closing the server prints a short
+   summary of how many messages were blocked, masked and clean.
+
+Good to know:
+- If one side is not open yet, your message waits and is delivered when it joins.
+- Optional settings: `./run.sh 4 2` uses 4 workers with 2 threads each, which checks long
+  messages faster. `./run.sh 1 1 0` removes the artificial delay.

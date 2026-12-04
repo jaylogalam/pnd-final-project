@@ -121,6 +121,42 @@ def check_chunk(chunk, count, threads, work_time, rank=0, live=False):
     return os.getpid(), time.perf_counter() - t0, results
 
 
+def split_jobs(words, size):
+    """Give each rank its share of the words plus one look-ahead word.
+    Returns one (chunk, count) per rank."""
+    n, r = divmod(len(words), size)
+    jobs, start = [], 0
+    for rank in range(size):
+        count = n + (rank < r)
+        jobs.append((words[start : start + count + 1], count))
+        start += count
+    return jobs
+
+
+def combine(results):
+    """Merge the per-rank results into (status, new_text, reason)."""
+    masked, banned, spam = [], [], []
+    for _, _, chunk in results:
+        for new_word, found, spam_hit, *_ in chunk:
+            masked.append(new_word)
+            banned += found
+            if spam_hit and spam_hit not in spam:
+                spam.append(spam_hit)
+    if spam:
+        return "blocked", None, "spam " + ", ".join(f'"{s}"' for s in spam)
+    if banned:
+        return "masked", " ".join(masked), ", ".join(banned)
+    return "clean", " ".join(masked), ""
+
+
+def say_combined(status, new_text, reason):
+    say(
+        f"    [5 combine]  {status.upper()}"
+        + (f" ({reason})" if reason else "")
+        + (f': "{new_text}"' if new_text is not None else ": message dropped")
+    )
+
+
 class TextProcessor:
     """MPI side. Rank 0 calls filter(); ranks > 0 sit in worker_loop()."""
 
@@ -153,95 +189,77 @@ class TextProcessor:
         self._start_round()
         self.comm.scatter([None] * self.size, root=0)
 
-    def filter(self, text):
-        """Rank 0: scatter the words, check them on all ranks, gather, combine.
-        Returns (status, new_text, reason). With `live`, every step is printed
-        as it happens."""
-        words = text.split()
-        n, r = divmod(len(words), self.size)
-        jobs, start = [], 0
-        for rank in range(self.size):
-            count = n + (rank < r)
-            jobs.append((words[start : start + count + 1], count))
-            start += count
-
-        if self.live:
-            say(
-                f"    [1 split]    {len(words)} word{'s' * (len(words) != 1)} over {self.size} MPI rank(s): "
-                + "   ".join(
-                    f"r{rank}: {' '.join(chunk[:count]) or '(none)'}"
-                    for rank, (chunk, count) in enumerate(jobs)
-                )
-            )
-            ahead = [
-                f'r{rank} +"{chunk[count]}"'
-                for rank, (chunk, count) in enumerate(jobs)
-                if count and len(chunk) > count
-            ]
-            say(
-                "    [2 scatter]  comm.scatter sends each rank its words"
-                + (
-                    f"; look-ahead word for two-word spam: {', '.join(ahead)}"
-                    if ahead
-                    else ""
-                )
-            )
-            say(
-                f"    [3 check]    omp parallel for, {self.threads} thread(s) per rank, static schedule"
-                " (times from each rank's start)"
-            )
-
+    def _run_round(self, jobs):
+        """Scatter the jobs, check on every rank, gather. Returns (results, seconds)."""
         t0 = time.perf_counter()
         self._start_round()
         mine = self.comm.scatter(jobs, root=0)
         results = self.comm.gather(
             check_chunk(*mine, self.threads, self.work_time, 0, self.live), root=0
         )
-        mpi_time = time.perf_counter() - t0
-        self.last_time = mpi_time
+        return results, time.perf_counter() - t0
 
-        masked, banned, spam = [], [], []
-        for _, _, chunk in results:
-            for new_word, found, spam_hit, *_ in chunk:
-                masked.append(new_word)
-                banned += found
-                if spam_hit and spam_hit not in spam:
-                    spam.append(spam_hit)
+    def _say_scatter(self, words, jobs):
+        say(
+            f"    [1 split]    {len(words)} word{'s' * (len(words) != 1)} over {self.size} MPI rank(s): "
+            + "   ".join(
+                f"r{rank}: {' '.join(chunk[:count]) or '(none)'}"
+                for rank, (chunk, count) in enumerate(jobs)
+            )
+        )
+        ahead = [
+            f'r{rank} +"{chunk[count]}"'
+            for rank, (chunk, count) in enumerate(jobs)
+            if count and len(chunk) > count
+        ]
+        say(
+            "    [2 scatter]  comm.scatter sends each rank its words"
+            + (f"; look-ahead word for two-word spam: {', '.join(ahead)}" if ahead else "")
+        )
+        say(
+            f"    [3 check]    omp parallel for, {self.threads} thread(s) per rank, static schedule"
+            " (times from each rank's start)"
+        )
 
-        if spam:
-            status, new_text = "blocked", None
-            reason = "spam " + ", ".join(f'"{s}"' for s in spam)
-        elif banned:
-            status, new_text, reason = "masked", " ".join(masked), ", ".join(banned)
+    def _say_gather(self, results, mpi_time):
+        say(
+            "    [4 gather]   comm.gather collects the results on rank 0: "
+            + "   ".join(
+                f"r{rank} (pid {pid}) {secs:.3f}s"
+                for rank, (pid, secs, _) in enumerate(results)
+            )
+            + f"   | round trip {mpi_time:.3f}s"
+        )
+
+    def _say_stats(self, mpi_time):
+        row = f"                 {self.size} x {self.threads:<3}  {mpi_time:8.3f}"
+        if self.base_time and mpi_time:
+            speedup = self.base_time / mpi_time
+            row += (
+                f"   {speedup:7.2f}   {speedup / (self.size * self.threads):10.0%}"
+                f"   (base time {self.base_time:.3f}s)"
+            )
         else:
-            status, new_text, reason = "clean", " ".join(masked), ""
+            row += "   (no --base-time given)"
+        say("    [  stats]   R x T   Time (s)   Speedup   Efficiency")
+        say(row)
 
+    def filter(self, text):
+        """Rank 0: split the words, check them on all ranks, combine.
+        Returns (status, new_text, reason). With `live`, every step is printed
+        as it happens."""
+        words = text.split()
+        jobs = split_jobs(words, self.size)
         if self.live:
-            say(
-                "    [4 gather]   comm.gather collects the results on rank 0: "
-                + "   ".join(
-                    f"r{rank} (pid {pid}) {secs:.3f}s"
-                    for rank, (pid, secs, _) in enumerate(results)
-                )
-                + f"   | round trip {mpi_time:.3f}s"
-            )
-            row = f"                 {self.size} x {self.threads:<3}  {mpi_time:8.3f}"
-            if self.base_time and mpi_time:
-                speedup = self.base_time / mpi_time
-                row += (
-                    f"   {speedup:7.2f}   {speedup / (self.size * self.threads):10.0%}"
-                    f"   (base time {self.base_time:.3f}s)"
-                )
-            else:
-                row += "   (no --base-time given)"
-            say("    [  stats]   R x T   Time (s)   Speedup   Efficiency")
-            say(row)
-            say(
-                f"    [5 combine]  {status.upper()}"
-                + (f" ({reason})" if reason else "")
-                + (f': "{new_text}"' if new_text is not None else ": message dropped")
-            )
-        return status, new_text, reason
+            self._say_scatter(words, jobs)
+        results, mpi_time = self._run_round(jobs)
+        self.last_time = mpi_time
+        outcome = combine(results)
+        if self.live:
+            self._say_gather(results, mpi_time)
+            self._say_stats(mpi_time)
+            say_combined(*outcome)
+        return outcome
 
 
 # ---- TCP side (rank 0) ----------------------------------------------------------
@@ -269,24 +287,43 @@ class ChatServer:
         writer.write((json.dumps(obj) + "\n").encode())
         return True
 
-    async def handle(self, reader, writer):
-        try:
-            hello = json.loads(await reader.readline())
-            role = hello["role"]
-            if role not in PEER:
-                raise ValueError(role)
-        except ValueError, KeyError, TypeError:
-            writer.close()
-            return
+    def attach(self, role, writer, hello):
+        """Make `writer` the connection for `role`, replacing any older one."""
         old = self.writers.get(role)
         if old is not None:
             old.close()
         self.writers[role] = writer
         self.names[role] = hello.get("name") or self.names[role]
         log(f"{role} connected as {self.names[role]!r}")
+
+    def flush_pending(self, role):
+        """Deliver what was held while `role` was away."""
         for obj in self.pending[role]:
             self.send(role, obj)
         self.pending[role].clear()
+
+    def detach(self, role, writer):
+        if self.writers.get(role) is writer:
+            del self.writers[role]
+            log(f"{role} disconnected")
+        writer.close()
+
+    async def read_hello(self, reader):
+        """First line of a connection. Returns the hello dict, or None if invalid."""
+        try:
+            hello = json.loads(await reader.readline())
+            return hello if hello["role"] in PEER else None
+        except ValueError, KeyError, TypeError:
+            return None
+
+    async def handle(self, reader, writer):
+        hello = await self.read_hello(reader)
+        if hello is None:
+            writer.close()
+            return
+        role = hello["role"]
+        self.attach(role, writer, hello)
+        self.flush_pending(role)
         try:
             async for raw in reader:
                 text = json.loads(raw).get("text", "").strip()
@@ -295,44 +332,41 @@ class ChatServer:
         except ConnectionError, json.JSONDecodeError:
             pass
         finally:
-            if self.writers.get(role) is writer:
-                del self.writers[role]
-                log(f"{role} disconnected")
-            writer.close()
+            self.detach(role, writer)
+
+    def totals(self):
+        c = self.counts
+        return f"{c['blocked']} blocked, {c['masked']} masked, {c['clean']} clean"
+
+    def forward_outcome(self, status, src, dst):
+        if status == "blocked":
+            return f"not forwarded; {src} told it was blocked"
+        if dst in self.writers:
+            return f"forwarded to {dst}"
+        return f"{dst} not connected; held until it joins"
+
+    def deliver(self, src, dst, name, status, new_text, reason):
+        """Send the filtered message on, or tell the sender why it was not."""
+        if status == "blocked":
+            self.send(src, {"type": "notice", "text": f"message blocked: {reason}"})
+        elif not self.send(dst, {"type": "chat", "name": name, "text": new_text}):
+            self.send(
+                src,
+                {"type": "notice", "text": f"{dst} is not connected; delivering when it joins"},
+            )
 
     async def process(self, src, text):
         dst, name = PEER[src], self.names[src]
         log(f'── {src} -> {dst}  {name}: "{text}"')
-        (
-            status,
-            new_text,
-            reason,
-        ) = await asyncio.get_running_loop().run_in_executor(
+        status, new_text, reason = await asyncio.get_running_loop().run_in_executor(
             self.mpi_thread, self.processor.filter, text
         )
         self.counts[status] += 1
-        c = self.counts
-        if status == "blocked":
-            outcome = f"not forwarded; {src} told it was blocked"
-        elif dst in self.writers:
-            outcome = f"forwarded to {dst}"
-        else:
-            outcome = f"{dst} not connected; held until it joins"
         say(
-            f"    [6 forward]  {outcome}   | totals: {c['blocked']} blocked,"
-            f" {c['masked']} masked, {c['clean']} clean\n"
+            f"    [6 forward]  {self.forward_outcome(status, src, dst)}"
+            f"   | totals: {self.totals()}\n"
         )
-        if status == "blocked":
-            self.send(src, {"type": "notice", "text": f"message blocked: {reason}"})
-            return
-        if not self.send(dst, {"type": "chat", "name": name, "text": new_text}):
-            self.send(
-                src,
-                {
-                    "type": "notice",
-                    "text": f"{dst} is not connected; delivering when it joins",
-                },
-            )
+        self.deliver(src, dst, name, status, new_text, reason)
 
     async def serve(self, host, port):
         server = await asyncio.start_server(self.handle, host, port)
@@ -345,7 +379,7 @@ class ChatServer:
             await server.serve_forever()
 
 
-def main():
+def parse_args():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument(
         "--host", default="127.0.0.1", help="use 0.0.0.0 to accept other machines"
@@ -369,7 +403,11 @@ def main():
     args = p.parse_args()
     if not 0 <= args.slowdown <= 100:
         p.error("--slowdown must be between 0 and 100")
+    return args
 
+
+def main():
+    args = parse_args()
     processor = TextProcessor(
         MPI.COMM_WORLD,
         args.threads,
@@ -388,10 +426,7 @@ def main():
         pass
     chat.mpi_thread.shutdown()
     processor.stop_workers()
-    c = chat.counts
-    print(
-        f"\nFilter log: {c['blocked']} blocked, {c['masked']} masked, {c['clean']} clean"
-    )
+    print(f"\nFilter log: {chat.totals()}")
 
 
 if __name__ == "__main__":

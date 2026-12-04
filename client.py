@@ -35,32 +35,44 @@ def listen(sock):
     _thread.interrupt_main()
 
 
-def main():
-    global last_sent
+def parse_args():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--name", default="Client", help="name the other side sees")
+    p.add_argument("--name", default=ROLE.capitalize(), help="name the other side sees")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=5000)
-    args = p.parse_args()
+    return p.parse_args()
 
+
+def connect(host, port):
     try:
-        sock = socket.create_connection((args.host, args.port))
+        return socket.create_connection((host, port))
     except OSError as e:
-        sys.exit(f"cannot reach the server at {args.host}:{args.port} ({e}); start server.py first")
+        sys.exit(f"cannot reach the server at {host}:{port} ({e}); start server.py first")
 
-    def send(obj):
-        sock.sendall((json.dumps(obj) + "\n").encode())
 
-    send({"role": ROLE, "name": args.name})
+def send(sock, obj):
+    sock.sendall((json.dumps(obj) + "\n").encode())
+
+
+def chat_loop(sock):
+    """Read lines from the user and send each non-empty one."""
+    global last_sent
+    while True:
+        text = input(PROMPT).strip()
+        last_sent = text
+        if text:
+            send(sock, {"text": text})
+
+
+def main():
+    args = parse_args()
+    sock = connect(args.host, args.port)
+    send(sock, {"role": ROLE, "name": args.name})
     threading.Thread(target=listen, args=(sock,), daemon=True).start()
     print(f"Connected to {args.host}:{args.port} as {args.name}. "
           "Type a message and press Enter; Ctrl+C to quit.")
     try:
-        while True:
-            text = input(PROMPT).strip()
-            last_sent = text
-            if text:
-                send({"text": text})
+        chat_loop(sock)
     except (KeyboardInterrupt, EOFError, OSError):
         print()
     finally:
